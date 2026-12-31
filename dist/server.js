@@ -23601,14 +23601,17 @@ function readStateEffect() {
     catch: (cause3) => new StateDecodeError({ cause: cause3 })
   })), exports_Effect.flatMap(decodeState), exports_Effect.catchAll((error) => error._tag === "StateReadError" && isMissingStateFile(error.cause) ? exports_Effect.succeed(emptyState()) : exports_Effect.fail(error)));
 }
-function writeStateEffect(state) {
+function writeStateEffect(state, before2) {
   return exports_Effect.tryPromise({
     try: async () => {
+      const contents = JSON.stringify(state, null, 2) + `
+`;
+      if (contents === before2)
+        return;
       const file = statePath();
       await mkdir(dirname(file), { recursive: true, mode: 448 });
       const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, JSON.stringify(state, null, 2) + `
-`, { mode: 384 });
+      await writeFile(tmp, contents, { mode: 384 });
       await rename3(tmp, file);
       await chmod(file, 384).catch(() => {
         return;
@@ -23807,7 +23810,7 @@ async function mutate5(fn2) {
         });
         return { state, value: value3 };
       }));
-      await exports_Effect.runPromise(writeStateEffect(result.state));
+      await exports_Effect.runPromise(writeStateEffect(result.state, before2));
       return result.value;
     } finally {
       await release();
@@ -23966,19 +23969,29 @@ async function acquireSessionLease(sessionID, instanceID, leaseMs) {
   });
 }
 async function renewSessionLease(sessionID, instanceID, revision, leaseMs, recoverExpired = false) {
+  const renewed = await renewSessionLeases([{ sessionID, instanceID, revision }], leaseMs, recoverExpired);
+  return renewed.get(sessionID) ?? null;
+}
+async function renewSessionLeases(leases, leaseMs, recoverExpired = false) {
   const duration2 = validLeaseMs(leaseMs);
+  const renewed = new Map;
+  if (!leases.length)
+    return renewed;
   return mutate5((state) => {
     const timestamp = now2();
-    const current = state.sessionLeases[sessionID];
-    if (!current || current.instanceID !== instanceID || current.revision !== revision)
-      return null;
-    if (current.expiresAt <= timestamp) {
-      if (!recoverExpired)
-        return null;
-      current.revision += 1;
+    for (const { sessionID, instanceID, revision } of leases) {
+      const current = state.sessionLeases[sessionID];
+      if (!current || current.instanceID !== instanceID || current.revision !== revision)
+        continue;
+      if (current.expiresAt <= timestamp) {
+        if (!recoverExpired)
+          continue;
+        current.revision += 1;
+      }
+      current.expiresAt = timestamp + duration2;
+      renewed.set(sessionID, { ...current });
     }
-    current.expiresAt = timestamp + duration2;
-    return { ...current };
+    return renewed;
   });
 }
 async function ownsSessionLease(sessionID, instanceID, revision) {
@@ -24427,20 +24440,81 @@ function isBusyEvent(event) {
   const status = event.properties?.status;
   return event.type === "session.status" && isRecord2(status) && status.type === "busy";
 }
-function enqueueSessionOperation(queues, sessionID, operation) {
-  const previous = queues.get(sessionID) ?? Promise.resolve();
+function enqueueSessionOperation(queues, sessions, operation) {
+  const ids3 = typeof sessions === "string" ? [sessions] : sessions;
+  const previous = Promise.all(ids3.map((id) => queues.get(id)));
   const current = previous.then(operation, operation);
   const settled = current.then(() => {
     return;
   }, () => {
     return;
   });
-  queues.set(sessionID, settled);
+  for (const id of ids3)
+    queues.set(id, settled);
   settled.then(() => {
-    if (queues.get(sessionID) === settled)
-      queues.delete(sessionID);
+    for (const id of ids3)
+      if (queues.get(id) === settled)
+        queues.delete(id);
   });
   return current;
+}
+function startLeaseHeartbeat(scheduler) {
+  const { observedSessions, keepAliveSessions, deletedSessions, ownedSessions, ownershipQueues, onError: onError3 } = scheduler;
+  async function tick() {
+    const active2 = new Set((await activeLoops()).map((loop3) => loop3.sessionID));
+    const renew = [];
+    const pending3 = [];
+    for (const id of active2) {
+      if (deletedSessions.has(id))
+        continue;
+      if (ownedSessions.has(id))
+        renew.push(id);
+      else if (observedSessions.has(id))
+        pending3.push(scheduler.observeSession(id).catch(onError3));
+      else if (keepAliveSessions.has(id))
+        pending3.push(scheduler.acquireOwnership(id).catch(onError3));
+    }
+    for (const id of deletedSessions)
+      pending3.push(scheduler.retryDeferredState(id).catch(onError3));
+    if (renew.length) {
+      pending3.push(enqueueSessionOperation(ownershipQueues, renew, async () => {
+        const leases = renew.flatMap((id) => ownedSessions.get(id) ?? []);
+        const renewed = await renewSessionLeases(leases, SESSION_LEASE_MS, true);
+        for (const lease of renewed.values())
+          ownedSessions.set(lease.sessionID, lease);
+        const schedules = new Map;
+        for (const loop3 of await activeLoops()) {
+          const group = schedules.get(loop3.sessionID);
+          if (group)
+            group.push(loop3);
+          else
+            schedules.set(loop3.sessionID, [loop3]);
+        }
+        for (const { sessionID } of leases) {
+          if (!renewed.has(sessionID)) {
+            await scheduler.loseOwnership(sessionID).catch(onError3);
+            continue;
+          }
+          await scheduler.reconcileTimers(sessionID, schedules.get(sessionID) ?? []);
+        }
+      }).catch(onError3));
+    }
+    await Promise.all(pending3);
+    for (const id of renew)
+      await scheduler.retryDeferredState(id).catch(onError3);
+  }
+  let running3;
+  const timer = setInterval(() => {
+    running3 ??= tick().catch(onError3).finally(() => {
+      running3 = undefined;
+    });
+    return running3;
+  }, SESSION_LEASE_HEARTBEAT_MS);
+  timer.unref?.();
+  return async () => {
+    clearInterval(timer);
+    await running3;
+  };
 }
 async function toolResult(sessionID, extra = {}) {
   const loops = await listLoops(sessionID);
@@ -24513,8 +24587,8 @@ var server = async ({ client, directory }, options) => {
       return false;
     }
   }
-  async function reconcileTimers(sessionID) {
-    for (const loop3 of await activeLoops(sessionID)) {
+  async function reconcileTimers(sessionID, loops) {
+    for (const loop3 of loops ?? await activeLoops(sessionID)) {
       const timer = timers.get(loop3.id);
       if (!sendingLoops.has(loop3.id) && (!timer || timer.nextRunAt !== loop3.nextRunAt))
         scheduleTimer(loop3);
@@ -24772,8 +24846,10 @@ var server = async ({ client, directory }, options) => {
     for (const sessionID of keepAliveSessions)
       await acquireOwnership(sessionID);
   }
-  async function observeSession(sessionID) {
+  async function observeSession(sessionID, forTool = false) {
     observedSessions.add(sessionID);
+    if (!forTool && !deletedSessions.has(sessionID) && !(await activeLoops(sessionID)).length)
+      return;
     if (!await acquireOwnership(sessionID))
       return;
     const wasDeleted = deletedSessions.has(sessionID);
@@ -24799,7 +24875,7 @@ var server = async ({ client, directory }, options) => {
     }
   }
   async function requireSessionLoop(loopID, sessionID) {
-    await observeSession(sessionID);
+    await observeSession(sessionID, true);
     const loop3 = await getLoop(loopID);
     if (!loop3)
       throw new Error(`no loop found with id "${loopID}"`);
@@ -24808,18 +24884,24 @@ var server = async ({ client, directory }, options) => {
     return loop3;
   }
   await rehydrate().catch(() => log3("error", "Failed to rehydrate loops", { category: "state" }));
-  const leaseHeartbeat = setInterval(() => {
-    for (const sessionID of new Set([...observedSessions, ...keepAliveSessions, ...deletedSessions])) {
-      const operation = ownedSessions.has(sessionID) ? renewOwnership(sessionID) : observedSessions.has(sessionID) ? observeSession(sessionID) : acquireOwnership(sessionID);
-      operation.then(() => retryDeferredState(sessionID)).catch(() => log3("error", "Loop lease heartbeat failed", { category: "state" }));
-    }
-  }, SESSION_LEASE_HEARTBEAT_MS);
-  leaseHeartbeat.unref?.();
+  const stopHeartbeat = startLeaseHeartbeat({
+    observedSessions,
+    keepAliveSessions,
+    deletedSessions,
+    ownedSessions,
+    ownershipQueues,
+    observeSession,
+    acquireOwnership,
+    loseOwnership,
+    reconcileTimers,
+    retryDeferredState,
+    onError: () => log3("error", "Loop lease heartbeat failed", { category: "state" })
+  });
   return {
     async dispose() {
       disposed = true;
+      await stopHeartbeat();
       await Promise.all(ownershipQueues.values());
-      clearInterval(leaseHeartbeat);
       for (const timer of timers.values())
         clearTimeout(timer.handle);
       timers.clear();
@@ -24845,7 +24927,7 @@ var server = async ({ client, directory }, options) => {
         },
         async execute(args2, context4) {
           const input = args2;
-          await observeSession(context4.sessionID);
+          await observeSession(context4.sessionID, true);
           const dynamic = !input.interval?.trim();
           const loop3 = await createLoop(context4.sessionID, {
             prompt: input.instruction,
@@ -25158,8 +25240,8 @@ async function setupV2(context4) {
       return false;
     }
   }
-  async function reconcileTimers(sessionID) {
-    for (const loop3 of await activeLoops(sessionID)) {
+  async function reconcileTimers(sessionID, loops) {
+    for (const loop3 of loops ?? await activeLoops(sessionID)) {
       const timer = timers.get(loop3.id);
       if (!sendingLoops.has(loop3.id) && (!timer || timer.nextRunAt !== loop3.nextRunAt))
         scheduleTimer(loop3);
@@ -25420,8 +25502,10 @@ async function setupV2(context4) {
     for (const sessionID of keepAliveSessions)
       await acquireOwnership(sessionID);
   }
-  async function observeSession(sessionID) {
+  async function observeSession(sessionID, forTool = false) {
     observedSessions.add(sessionID);
+    if (!forTool && !deletedSessions.has(sessionID) && !(await activeLoops(sessionID)).length)
+      return;
     if (!await acquireOwnership(sessionID))
       return;
     const wasDeleted = deletedSessions.has(sessionID);
@@ -25450,7 +25534,7 @@ async function setupV2(context4) {
     }
   }
   async function requireSessionLoop(loopID, sessionID) {
-    await observeSession(sessionID);
+    await observeSession(sessionID, true);
     const loop3 = await getLoop(loopID);
     if (!loop3)
       throw new Error(`no loop found with id "${loopID}"`);
@@ -25605,13 +25689,19 @@ async function setupV2(context4) {
     }
   }));
   await rehydrate().catch(() => v2Log("error", "Failed to rehydrate loops", { category: "state" }));
-  const leaseHeartbeat = setInterval(() => {
-    for (const sessionID of new Set([...observedSessions, ...keepAliveSessions, ...deletedSessions])) {
-      const operation = ownedSessions.has(sessionID) ? renewOwnership(sessionID) : observedSessions.has(sessionID) ? observeSession(sessionID) : acquireOwnership(sessionID);
-      operation.then(() => retryDeferredState(sessionID)).catch(() => v2Log("error", "Loop lease heartbeat failed", { category: "state" }));
-    }
-  }, SESSION_LEASE_HEARTBEAT_MS);
-  leaseHeartbeat.unref?.();
+  const stopHeartbeat = startLeaseHeartbeat({
+    observedSessions,
+    keepAliveSessions,
+    deletedSessions,
+    ownedSessions,
+    ownershipQueues,
+    observeSession,
+    acquireOwnership,
+    loseOwnership,
+    reconcileTimers,
+    retryDeferredState,
+    onError: () => v2Log("error", "Loop lease heartbeat failed", { category: "state" })
+  });
   let eventIterator;
   const consumer = (async () => {
     const subscription = context4.event.subscribe({ signal: abortController.signal });
@@ -25635,8 +25725,8 @@ async function setupV2(context4) {
   })();
   return async () => {
     disposed = true;
+    await stopHeartbeat();
     await Promise.all(ownershipQueues.values());
-    clearInterval(leaseHeartbeat);
     abortController.abort();
     pendingIdleChecks.clear();
     for (const timer of timers.values())
@@ -25684,7 +25774,7 @@ function loopToolsV2(services) {
       options: { codemode: false },
       execute: async (args2, toolContext) => {
         const input = args2;
-        await services.observeSession(toolContext.sessionID);
+        await services.observeSession(toolContext.sessionID, true);
         const dynamic = !input.interval?.trim();
         const loop3 = await createLoop(toolContext.sessionID, {
           prompt: input.instruction,

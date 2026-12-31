@@ -34,6 +34,7 @@ import {
   recordRunSentClaimed,
   releaseSessionLease,
   renewSessionLease,
+  renewSessionLeases,
   type SessionLease,
   type LoopSnapshot,
 } from "./state"
@@ -142,17 +143,83 @@ function isBusyEvent(event: { type?: string; properties?: Record<string, unknown
 
 function enqueueSessionOperation<T>(
   queues: Map<string, Promise<void>>,
-  sessionID: string,
+  sessions: string | string[],
   operation: () => Promise<T>,
 ) {
-  const previous = queues.get(sessionID) ?? Promise.resolve()
+  const ids = typeof sessions === "string" ? [sessions] : sessions
+  const previous = Promise.all(ids.map((id) => queues.get(id)))
   const current = previous.then(operation, operation)
   const settled = current.then(() => undefined, () => undefined)
-  queues.set(sessionID, settled)
+  for (const id of ids) queues.set(id, settled)
   void settled.then(() => {
-    if (queues.get(sessionID) === settled) queues.delete(sessionID)
+    for (const id of ids) if (queues.get(id) === settled) queues.delete(id)
   })
   return current
+}
+
+function startLeaseHeartbeat(scheduler: {
+  observedSessions: Set<string>
+  keepAliveSessions: Set<string>
+  deletedSessions: Set<string>
+  ownedSessions: Map<string, SessionLease>
+  ownershipQueues: Map<string, Promise<void>>
+  observeSession: (id: string) => Promise<void>
+  acquireOwnership: (id: string) => Promise<boolean>
+  loseOwnership: (id: string) => Promise<void>
+  reconcileTimers: (id: string, loops?: LoopSnapshot[]) => Promise<void>
+  retryDeferredState: (id: string) => Promise<void>
+  onError: () => void
+}) {
+  const { observedSessions, keepAliveSessions, deletedSessions, ownedSessions, ownershipQueues, onError } = scheduler
+  async function tick() {
+    // Observation allows recovery, but is not itself a reason to maintain a lease.
+    const active = new Set((await activeLoops()).map((loop) => loop.sessionID))
+    const renew: string[] = []
+    const pending: Promise<unknown>[] = []
+    for (const id of active) {
+      if (deletedSessions.has(id)) continue
+      if (ownedSessions.has(id)) renew.push(id)
+      else if (observedSessions.has(id)) pending.push(scheduler.observeSession(id).catch(onError))
+      else if (keepAliveSessions.has(id)) pending.push(scheduler.acquireOwnership(id).catch(onError))
+    }
+    // A deletion still needs cleanup when the only remaining loops are paused.
+    for (const id of deletedSessions) pending.push(scheduler.retryDeferredState(id).catch(onError))
+    if (renew.length) {
+      // Join each session's queue before sampling revisions. Never race a delivery
+      // renewing its lease or apply a stale batch over a newer ownership epoch.
+      pending.push(enqueueSessionOperation(ownershipQueues, renew, async () => {
+        const leases = renew.flatMap((id) => ownedSessions.get(id) ?? [])
+        const renewed = await renewSessionLeases(leases, SESSION_LEASE_MS, true)
+        for (const lease of renewed.values()) ownedSessions.set(lease.sessionID, lease)
+        // Schedules may have changed while waiting for the queues or the file lock.
+        const schedules = new Map<string, LoopSnapshot[]>()
+        for (const loop of await activeLoops()) {
+          const group = schedules.get(loop.sessionID)
+          if (group) group.push(loop)
+          else schedules.set(loop.sessionID, [loop])
+        }
+        for (const { sessionID } of leases) {
+          if (!renewed.has(sessionID)) {
+            await scheduler.loseOwnership(sessionID).catch(onError)
+            continue
+          }
+          await scheduler.reconcileTimers(sessionID, schedules.get(sessionID) ?? [])
+        }
+      }).catch(onError))
+    }
+    await Promise.all(pending)
+    for (const id of renew) await scheduler.retryDeferredState(id).catch(onError)
+  }
+  let running: Promise<void> | undefined
+  const timer = setInterval(() => {
+    running ??= tick().catch(onError).finally(() => { running = undefined })
+    return running
+  }, SESSION_LEASE_HEARTBEAT_MS)
+  timer.unref?.()
+  return async () => {
+    clearInterval(timer)
+    await running
+  }
 }
 
 async function toolResult(sessionID: string, extra: Record<string, unknown> = {}) {
@@ -243,8 +310,8 @@ const server: Plugin = async ({ client, directory }, options?: Options) => {
     }
   }
 
-  async function reconcileTimers(sessionID: string) {
-    for (const loop of await activeLoops(sessionID)) {
+  async function reconcileTimers(sessionID: string, loops?: LoopSnapshot[]) {
+    for (const loop of loops ?? await activeLoops(sessionID)) {
       const timer = timers.get(loop.id)
       if (!sendingLoops.has(loop.id) && (!timer || timer.nextRunAt !== loop.nextRunAt)) scheduleTimer(loop)
     }
@@ -506,8 +573,9 @@ const server: Plugin = async ({ client, directory }, options?: Options) => {
     for (const sessionID of keepAliveSessions) await acquireOwnership(sessionID)
   }
 
-  async function observeSession(sessionID: string) {
+  async function observeSession(sessionID: string, forTool = false) {
     observedSessions.add(sessionID)
+    if (!forTool && !deletedSessions.has(sessionID) && !(await activeLoops(sessionID)).length) return
     if (!(await acquireOwnership(sessionID))) return
     const wasDeleted = deletedSessions.has(sessionID)
     await retryDeferredState(sessionID)
@@ -534,7 +602,7 @@ const server: Plugin = async ({ client, directory }, options?: Options) => {
   }
 
   async function requireSessionLoop(loopID: string, sessionID: string) {
-    await observeSession(sessionID)
+    await observeSession(sessionID, true)
     const loop = await getLoop(loopID)
     if (!loop) throw new Error(`no loop found with id "${loopID}"`)
     if (loop.sessionID !== sessionID) throw new Error(`loop "${loopID}" belongs to a different session`)
@@ -542,20 +610,17 @@ const server: Plugin = async ({ client, directory }, options?: Options) => {
   }
 
   await rehydrate().catch(() => log("error", "Failed to rehydrate loops", { category: "state" }))
-  const leaseHeartbeat = setInterval(() => {
-    for (const sessionID of new Set([...observedSessions, ...keepAliveSessions, ...deletedSessions])) {
-      const operation = ownedSessions.has(sessionID) ? renewOwnership(sessionID) :
-        observedSessions.has(sessionID) ? observeSession(sessionID) : acquireOwnership(sessionID)
-      void operation.then(() => retryDeferredState(sessionID)).catch(() => log("error", "Loop lease heartbeat failed", { category: "state" }))
-    }
-  }, SESSION_LEASE_HEARTBEAT_MS)
-  leaseHeartbeat.unref?.()
+  const stopHeartbeat = startLeaseHeartbeat({
+    observedSessions, keepAliveSessions, deletedSessions, ownedSessions, ownershipQueues,
+    observeSession, acquireOwnership, loseOwnership, reconcileTimers, retryDeferredState,
+    onError: () => log("error", "Loop lease heartbeat failed", { category: "state" }),
+  })
 
   return {
     async dispose() {
       disposed = true
+      await stopHeartbeat()
       await Promise.all(ownershipQueues.values())
-      clearInterval(leaseHeartbeat)
       for (const timer of timers.values()) clearTimeout(timer.handle)
       timers.clear()
       dynamicPending.clear()
@@ -585,7 +650,7 @@ const server: Plugin = async ({ client, directory }, options?: Options) => {
         },
         async execute(args, context) {
           const input = args as { instruction: string; interval?: string; max_runs?: number; keep_alive?: boolean }
-          await observeSession(context.sessionID)
+          await observeSession(context.sessionID, true)
           const dynamic = !input.interval?.trim()
           const loop = await createLoop(context.sessionID, {
             prompt: input.instruction,
@@ -820,7 +885,7 @@ type LoopServices = {
   maxLoopsPerSession: number
   dynamicMaxDelaySeconds: number
   observedSessions: Set<string>
-  observeSession: (sessionID: string) => Promise<void>
+  observeSession: (sessionID: string, forTool?: boolean) => Promise<void>
   dynamicPending: Map<string, PendingDynamicTurn>
   scheduleTimer: (loop: LoopSnapshot) => void
   cancelTimer: (loopID: string) => void
@@ -934,8 +999,8 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
     }
   }
 
-  async function reconcileTimers(sessionID: string) {
-    for (const loop of await activeLoops(sessionID)) {
+  async function reconcileTimers(sessionID: string, loops?: LoopSnapshot[]) {
+    for (const loop of loops ?? await activeLoops(sessionID)) {
       const timer = timers.get(loop.id)
       if (!sendingLoops.has(loop.id) && (!timer || timer.nextRunAt !== loop.nextRunAt)) scheduleTimer(loop)
     }
@@ -1195,8 +1260,9 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
     for (const sessionID of keepAliveSessions) await acquireOwnership(sessionID)
   }
 
-  async function observeSession(sessionID: string) {
+  async function observeSession(sessionID: string, forTool = false) {
     observedSessions.add(sessionID)
+    if (!forTool && !deletedSessions.has(sessionID) && !(await activeLoops(sessionID)).length) return
     if (!(await acquireOwnership(sessionID))) return
     const wasDeleted = deletedSessions.has(sessionID)
     await retryDeferredState(sessionID)
@@ -1226,7 +1292,7 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   }
 
   async function requireSessionLoop(loopID: string, sessionID: string) {
-    await observeSession(sessionID)
+    await observeSession(sessionID, true)
     const loop = await getLoop(loopID)
     if (!loop) throw new Error(`no loop found with id "${loopID}"`)
     if (loop.sessionID !== sessionID) throw new Error(`loop "${loopID}" belongs to a different session`)
@@ -1392,14 +1458,11 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   )
 
   await rehydrate().catch(() => v2Log("error", "Failed to rehydrate loops", { category: "state" }))
-  const leaseHeartbeat = setInterval(() => {
-    for (const sessionID of new Set([...observedSessions, ...keepAliveSessions, ...deletedSessions])) {
-      const operation = ownedSessions.has(sessionID) ? renewOwnership(sessionID) :
-        observedSessions.has(sessionID) ? observeSession(sessionID) : acquireOwnership(sessionID)
-      void operation.then(() => retryDeferredState(sessionID)).catch(() => v2Log("error", "Loop lease heartbeat failed", { category: "state" }))
-    }
-  }, SESSION_LEASE_HEARTBEAT_MS)
-  leaseHeartbeat.unref?.()
+  const stopHeartbeat = startLeaseHeartbeat({
+    observedSessions, keepAliveSessions, deletedSessions, ownedSessions, ownershipQueues,
+    observeSession, acquireOwnership, loseOwnership, reconcileTimers, retryDeferredState,
+    onError: () => v2Log("error", "Loop lease heartbeat failed", { category: "state" }),
+  })
 
   let eventIterator: AsyncIterator<unknown> | undefined
   const consumer = (async () => {
@@ -1425,8 +1488,8 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
 
   return async () => {
     disposed = true
+    await stopHeartbeat()
     await Promise.all(ownershipQueues.values())
-    clearInterval(leaseHeartbeat)
     abortController.abort()
     pendingIdleChecks.clear()
     for (const timer of timers.values()) clearTimeout(timer.handle)
@@ -1481,7 +1544,7 @@ function loopToolsV2(services: LoopServices): ToolV2Info[] {
       options: { codemode: false },
       execute: async (args, toolContext) => {
         const input = args as { instruction: string; interval?: string; max_runs?: number; keep_alive?: boolean }
-        await services.observeSession(toolContext.sessionID)
+        await services.observeSession(toolContext.sessionID, true)
         const dynamic = !input.interval?.trim()
         const loop = await createLoop(toolContext.sessionID, {
           prompt: input.instruction,

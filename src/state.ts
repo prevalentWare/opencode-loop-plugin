@@ -182,13 +182,15 @@ function readStateEffect() {
   )
 }
 
-function writeStateEffect(state: State) {
+function writeStateEffect(state: State, before: string | null) {
   return Effect.tryPromise({
     try: async () => {
+      const contents = JSON.stringify(state, null, 2) + "\n"
+      if (contents === before) return
       const file = statePath()
       await mkdir(dirname(file), { recursive: true, mode: 0o700 })
       const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-      await writeFile(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 })
+      await writeFile(tmp, contents, { mode: 0o600 })
       await rename(tmp, file)
       await chmod(file, 0o600).catch(() => undefined)
     },
@@ -401,7 +403,7 @@ async function mutate<T>(fn: (state: State) => T | Promise<T>) {
           return { state, value }
         }),
       )
-      await Effect.runPromise(writeStateEffect(result.state))
+      await Effect.runPromise(writeStateEffect(result.state, before))
       return result.value
     } finally {
       await release()
@@ -569,17 +571,32 @@ export async function acquireSessionLease(sessionID: string, instanceID: string,
 
 /** Renews only the exact lease revision previously returned to this instance. */
 export async function renewSessionLease(sessionID: string, instanceID: string, revision: number, leaseMs: number, recoverExpired = false) {
+  const renewed = await renewSessionLeases([{ sessionID, instanceID, revision }], leaseMs, recoverExpired)
+  return renewed.get(sessionID) ?? null
+}
+
+/** Renew a heartbeat in one locked mutation, fencing each session independently. */
+export async function renewSessionLeases(
+  leases: readonly Pick<SessionLease, "sessionID" | "instanceID" | "revision">[],
+  leaseMs: number,
+  recoverExpired = false,
+) {
   const duration = validLeaseMs(leaseMs)
+  const renewed = new Map<string, SessionLease>()
+  if (!leases.length) return renewed
   return mutate((state) => {
     const timestamp = now()
-    const current = state.sessionLeases[sessionID]
-    if (!current || current.instanceID !== instanceID || current.revision !== revision) return null
-    if (current.expiresAt <= timestamp) {
-      if (!recoverExpired) return null
-      current.revision += 1
+    for (const { sessionID, instanceID, revision } of leases) {
+      const current = state.sessionLeases[sessionID]
+      if (!current || current.instanceID !== instanceID || current.revision !== revision) continue
+      if (current.expiresAt <= timestamp) {
+        if (!recoverExpired) continue
+        current.revision += 1
+      }
+      current.expiresAt = timestamp + duration
+      renewed.set(sessionID, { ...current })
     }
-    current.expiresAt = timestamp + duration
-    return { ...current }
+    return renewed
   })
 }
 
