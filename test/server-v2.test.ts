@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -729,6 +729,46 @@ test("V2 session deletion stops the session's loops", async () => {
 
   mock.stream.end()
   await cleanup()
+})
+
+test("V2 only heartbeats active sessions and leaves a paused scheduler idle", async () => {
+  const mock = makeMockContext()
+  const intervals = spyOn(globalThis, "setInterval")
+  const cleanup = await plugin.setup(mock as never)
+  try {
+    const heartbeat = intervals.mock.calls.find(([, delay]) => delay === 30_000)?.[0]
+    if (typeof heartbeat !== "function") throw new Error("missing lease heartbeat")
+    const file = join(dir, "loops.json")
+    for (let i = 0; i < 10; i++) await mock.hooks.context?.({ sessionID: `ses_idle_${i}`, system: [] })
+    await heartbeat()
+    expect(await Bun.file(file).exists()).toBe(false)
+
+    const ids = ["ses_one", "ses_two", "ses_paused"]
+    const loops: string[] = []
+    for (const id of ids) {
+      const result = await loopTool(mock, "create_loop").execute({ instruction: "tick", interval: "1m" }, toolContext(id))
+      loops.push(JSON.parse(contentOf(result)).created as string)
+    }
+    const pause = async (index: number) =>
+      loopTool(mock, "pause_loop").execute({ loop_id: loops[index] }, toolContext(ids[index]!))
+    await pause(2)
+    const before = JSON.parse(await readFile(file, "utf8")).sessionLeases
+    await sleep(10)
+    await heartbeat()
+    const after = JSON.parse(await readFile(file, "utf8")).sessionLeases
+    expect(after.ses_one.expiresAt).toBeGreaterThan(before.ses_one.expiresAt)
+    expect(after.ses_two.expiresAt).toBe(after.ses_one.expiresAt)
+    expect(after.ses_paused).toEqual(before.ses_paused)
+    await pause(0)
+    await pause(1)
+    const paused = await readFile(file, "utf8")
+    await heartbeat()
+    expect(await readFile(file, "utf8")).toBe(paused)
+  } finally {
+    intervals.mockRestore()
+    mock.stream.end()
+    await cleanup()
+  }
 })
 
 test("V2 rehydrated loops resume after an authoritative idle event", async () => {

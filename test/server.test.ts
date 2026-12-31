@@ -86,6 +86,17 @@ async function waitFor(predicate: () => boolean | Promise<boolean>) {
   expect(await predicate()).toBe(true)
 }
 
+test("V1 passive sessions do not create lease state", async () => {
+  const hooks = await makeServer([])
+  try {
+    await busy(hooks, "ses_plain")
+    await idle(hooks, "ses_plain")
+    expect(await Bun.file(join(dir, "loops.json")).exists()).toBe(false)
+  } finally {
+    await hooks.dispose?.()
+  }
+})
+
 test("create_loop schedules an iteration and injects the prompt when due", async () => {
   const sent: SentPrompt[] = []
   const hooks = await makeServer(sent)

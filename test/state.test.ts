@@ -29,6 +29,7 @@ import {
   recordRunSent,
   releaseSessionLease,
   renewSessionLease,
+  renewSessionLeases,
   resumeLoop,
   scheduleNextRun,
   stopLoop,
@@ -72,10 +73,30 @@ test("formats intervals back to compact strings", () => {
   expect(formatInterval(null)).toBe("dynamic")
 })
 
+test("batch renewal recovers expired leases without extending stale or foreign epochs", async () => {
+  const expired = (await acquireSessionLease("ses_expired", "a", 1))!
+  const stale = (await acquireSessionLease("ses_stale", "a", 60_000))!
+  const foreign = (await acquireSessionLease("ses_foreign", "a", 60_000))!
+  await releaseSessionLease("ses_stale", "a", stale.revision)
+  await releaseSessionLease("ses_foreign", "a", foreign.revision)
+  const next = await acquireSessionLease("ses_stale", "a", 60_000)
+  const other = await acquireSessionLease("ses_foreign", "b", 60_000)
+  await Bun.sleep(5)
+  const renewed = await renewSessionLeases([expired, stale, foreign], 60_000, true)
+  expect([...renewed.keys()]).toEqual(["ses_expired"])
+  expect(renewed.get("ses_expired")?.revision).toBe(expired.revision + 1)
+  const state = JSON.parse(await readFile(join(dir, "loops.json"), "utf8"))
+  expect(state.sessionLeases.ses_stale).toEqual(next)
+  expect(state.sessionLeases.ses_foreign).toEqual(other)
+})
+
 test("atomically acquires, revises, validates, and releases session leases", async () => {
   const first = await acquireSessionLease("ses_1", "instance-a", 60_000)
   expect(first?.revision).toBe(1)
+  const file = join(dir, "loops.json")
+  const before = await stat(file)
   expect(await acquireSessionLease("ses_1", "instance-b", 60_000)).toBeNull()
+  expect((await stat(file)).ino).toBe(before.ino)
   expect(await ownsSessionLease("ses_1", "instance-a", first!.revision)).toBe(true)
 
   const renewed = await renewSessionLease("ses_1", "instance-a", first!.revision, 60_000)
